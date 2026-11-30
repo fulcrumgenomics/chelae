@@ -11,6 +11,8 @@ versioned entry stamped with the release date; new entries should go under
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
 ### Added
 
 - `chelae trim --comment-tag TAG:TYPE:VALUE` adds a SAM tag to each read's FASTQ comment, so `bwa mem -C` copies it onto every alignment with no FASTQ-to-uBAM round trip. It may be repeated. The value is fixed text, such as a read group (`RG:Z:run1`), or one of three placeholders: `{umi}`, the UMI extracted by `M` read-structure segments (`RX:Z:{umi}`), which then goes in the comment instead of the read name; `{umi-qual}`, its base qualities (`QX:Z:{umi-qual}`); and `{index}`, the sample index of an Illumina comment such as `1:N:0:ACGT` (`BC:Z:{index}`). The comment is rewritten to hold only tab-separated SAM tags, since `bwa mem -C` copies it verbatim. It's read as `samtools import` reads it, as an optional Illumina comment after the read-id, then fields separated by tabs only: valid `TAG:TYPE:VALUE` fields are kept (the first of each tag, with spaces inside a `Z` value preserved) unless a `--comment-tag` names the same tag (an `{index}` tag on a read whose comment has no index writes nothing and leaves the comment's own tag), and all other text is dropped. With `--comment-tag`, `--mate-suffix-mode auto` writes paired read-ids with `/1` and `/2`, because the dropped Illumina read number no longer tells the mates apart and `bwa mem` strips only that suffix. UMI tags ported from #20 by @clintval, and fixed tags from #44 by @nh13.
@@ -261,7 +263,8 @@ on 2026-04-21; the entire `chelae trim` implementation was developed as
 The pre-split incremental history (design decisions, performance work,
 benchmarks) lives in the `fqtk` repo.
 
-[Unreleased]: https://github.com/fulcrumgenomics/chelae/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/fulcrumgenomics/chelae/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/fulcrumgenomics/chelae/releases/tag/v0.3.0
 [0.2.1]: https://github.com/fulcrumgenomics/chelae/releases/tag/v0.2.1
 [0.2.0]: https://github.com/fulcrumgenomics/chelae/releases/tag/v0.2.0
 [0.1.0]: https://github.com/fulcrumgenomics/chelae/releases/tag/v0.1.0
