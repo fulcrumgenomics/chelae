@@ -16,6 +16,10 @@ versioned entry stamped with the release date; new entries should go under
 - The library has an `overlap` module, which finds where the insert ends in each read of a pair, from the mates' overlap and from adapter sequence, exactly as `chelae trim` does. Other Rust tools can call it to trim adapters from reads they process themselves.
 - The crates that only the `chelae` program needs are behind a `cli` feature, on by default. A tool that uses the library can set `default-features = false` to leave them out.
 
+### Changed
+
+- `chelae trim` now counts the mates' read-structure prefixes, such as UMIs, as evidence of a paired-end read-through. On a short insert each mate reads its own prefix and its partner's, and the two copies agreeing by chance, at 1 in 4 per base, multiplies the chance that the bases past the insert match adapter. Low-quality pairs whose mates read only a few adapter bases, or end inside each other's UMIs, are now trimmed when that chance is at most `--overlap-evidence-fpr`. The prefixes don't count when a mate's bases past the insert couldn't be adapter (over a quarter of them mismatch), so a satellite whose UMIs continue its repeat isn't cut short.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
