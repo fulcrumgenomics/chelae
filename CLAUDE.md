@@ -34,6 +34,7 @@ bash ci/check.sh
 # Individual steps: the cargo aliases CI runs (see .cargo/config.toml)
 cargo ci-fmt     # fmt --all -- --check; `cargo fmt --all` fixes formatting
 cargo ci-lint    # clippy --all-features --all-targets --locked -- -D warnings
+cargo ci-lib     # clippy --lib --no-default-features --locked -- -D warnings
 cargo ci-test    # test --all-features --locked
 
 # Run a single test
@@ -167,6 +168,8 @@ These were the pending fqtk tasks at the time of split and remain open for chela
 - **SIMD FASTQ serializer** — ditto; byte-moving code is likely memory-bound, not compute-bound.
 
 ## Key Dependencies
+
+The library needs only `anyhow`, `flate2`, `log` and `wide`. Every crate that only the program needs is optional, behind the default `cli` feature, so tools that use the library don't build it; `cargo ci-lib` checks that the library compiles without them.
 
 - `read-structure` — parses read structure strings (e.g. `8B92T`) into typed segments.
 - `fgoxide` — Fulcrum Genomics utilities (chunked read-ahead iterator, delimited I/O).

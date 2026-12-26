@@ -3,6 +3,7 @@
 [alias]
 ci-fmt = "fmt --all -- --check"
 ci-lint = "clippy --all-features --all-targets --locked -- -D warnings"
+ci-lib = "clippy --lib --no-default-features --locked -- -D warnings"
 ci-test = "test --all-features --locked"
 
 # No build-wide rustflags. Plain `cargo build --release` produces a portable

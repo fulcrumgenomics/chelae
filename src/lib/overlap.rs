@@ -32,9 +32,10 @@
 use crate::adapter_db::{ALL_KITS, KitAdapter, expand_kit_name};
 use crate::{IUPAC_MASKS, fmt_count};
 use anyhow::{Result, anyhow};
-use fgoxide::io::Io;
+use flate2::read::MultiGzDecoder;
 use log::info;
-use std::io::BufRead;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wide::u8x16;
@@ -1933,6 +1934,17 @@ fn load_adapter_fasta(path: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(load_adapter_fasta_with_names(path)?.into_iter().map(|(_, s)| s).collect())
 }
 
+/// Opens a FASTA file, decompressing it if its name ends in `.gz` or `.bgz`.
+fn open_fasta(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let file = BufReader::with_capacity(FASTA_BUFFER_SIZE, File::open(path)?);
+    let gzipped = path.extension().is_some_and(|ext| ext == "gz" || ext == "bgz");
+    Ok(if gzipped {
+        Box::new(BufReader::with_capacity(FASTA_BUFFER_SIZE, MultiGzDecoder::new(file)))
+    } else {
+        Box::new(file)
+    })
+}
+
 /// Loads adapter sequences from a FASTA file, returning `(name, sequence)` pairs.
 /// Sequences must be IUPAC-compatible. Records without a `>` header receive a
 /// synthetic name `record_<N>` (1-based) so every entry has *something* a caller
@@ -1943,9 +1955,8 @@ fn load_adapter_fasta(path: &Path) -> Result<Vec<Vec<u8>>> {
 /// empty-sequence record and rejected by the trailing `validate_adapter_bases`
 /// pass — silently overwriting the header would drop the user's declared entry.
 pub fn load_adapter_fasta_with_names(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    let reader = Io::new(5, FASTA_BUFFER_SIZE)
-        .new_reader(path)
-        .map_err(|e| anyhow!("Failed to open adapter FASTA {path:?}: {e}"))?;
+    let reader =
+        open_fasta(path).map_err(|e| anyhow!("Failed to open adapter FASTA {path:?}: {e}"))?;
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut current_name: Option<String> = None;
     let mut current_seq: Vec<u8> = Vec::new();
@@ -2078,6 +2089,31 @@ fn reverse_complement(seq: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    #[test]
+    fn an_adapter_fasta_may_be_gzipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let gzip = |text: &str| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(text.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        };
+        let members = [gzip(">a one\nACGT\nAC\n"), gzip(">b\nTTNN\n")].concat();
+        let expected = [("a".to_string(), b"ACGTAC".to_vec()), ("b".to_string(), b"TTNN".to_vec())];
+        for (name, bytes) in [
+            ("a.fa", b">a one\nACGT\nAC\n>b\nTTNN\n".to_vec()),
+            ("a.fa.gz", members.clone()),
+            ("a.fa.bgz", members),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(load_adapter_fasta_with_names(&path).unwrap(), expected, "{name}");
+        }
+        let missing = load_adapter_fasta_with_names(&dir.path().join("none.fa")).unwrap_err();
+        assert!(missing.to_string().contains("No such file"), "{missing}");
+    }
 
     /// A search with `chelae trim`'s defaults and the adapters of `kits`.
     fn search(kits: &[&str], use_pe_overlap: bool) -> InsertSearch {

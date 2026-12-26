@@ -49,6 +49,9 @@ jobs:
       - name: cargo ci-lint
         run: cargo ci-lint
 
+      - name: cargo ci-lib
+        run: cargo ci-lib
+
   format:
     name: Format
     runs-on: ubuntu-24.04
