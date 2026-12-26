@@ -13,8 +13,8 @@ bash ci/check.sh
 
 This runs the cargo aliases defined in `.cargo/config.toml`, which CI runs as
 well: `cargo ci-fmt` (a formatting check; `cargo fmt --all` fixes it),
-`cargo ci-lint` (clippy with `-D warnings`) and `cargo ci-test`, all `--locked`
-where it applies.
+`cargo ci-lint` (clippy with `-D warnings`), `cargo ci-lib` (the same for the library
+without the program's crates) and `cargo ci-test`, all `--locked` where it applies.
 
 The pinned toolchain (`rust-toolchain.toml`) is what CI uses; the minimum
 supported version is the `rust-version` in `Cargo.toml`. Clippy's
