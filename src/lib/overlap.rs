@@ -64,8 +64,8 @@ const ADAPTER_EVIDENCE_PROBE_LEN: usize = 16;
 const NEAR_WALK_SHIFTS: isize = 4;
 /// Mismatch rate up to which a PE-overlap probe past `--overlap-max-mismatch-rate` still
 /// confirms a read-through, when one mate's bases past the cut are adapter on their own,
-/// as when the other mate's 3' end has degraded. Unrelated sequence matches a 64-base
-/// probe this well with probability around 1e-14.
+/// as when the other mate's 3' end has degraded, or the mates' prefixes confirm it.
+/// Unrelated sequence matches a 64-base probe this well with probability around 1e-14.
 const RELAXED_PROBE_MISMATCH_RATE: f64 = 0.30;
 
 /// How to find where the insert ends in each read of a pair, or in a single read.
@@ -678,7 +678,8 @@ struct AcceptedOverlap {
     tail_mismatches: usize,
     /// Tail bases compared across both mates (0 when no mate extends past the cut).
     tail_compared: usize,
-    /// [`OverlapAdapterLibrary::chance`] for the tails; `1.0` when none were compared.
+    /// [`OverlapAdapterLibrary::chance`] for the tails, times [`PrefixMatch::chance`] when
+    /// each tail could be adapter; `1.0` when no tails were compared.
     chance: f64,
 }
 
@@ -727,7 +728,7 @@ enum ProbeOutcome {
     Accept(AcceptedOverlap),
     /// Probe matched but the bases the overlap would cut didn't look like what they
     /// should be: adapter past the insert, or the mate's read-structure prefix just
-    /// before it (see `mate_prefixes_match`).
+    /// before it (see `PrefixMatch`).
     EvidenceFail,
     /// Probe didn't match within the mismatch budget. Caller continues the walk.
     ProbeFail,
@@ -1172,7 +1173,7 @@ fn find_best_adapter_match(
 ///   R1 reads past the insert's end do adapter-evidence bases exist, R1's alone; these
 ///   matches are otherwise accepted on the probe, plus, where the shift would trim part
 ///   of a mate's read-structure prefix, on those bases matching it (as at `shift = 0`;
-///   see `mate_prefixes_match`).
+///   see `PrefixMatch`).
 ///
 /// Walk. The walk that decides the trim covers the shifts `[-(r2.len() − min_overlap), 0]`,
 /// outward from `center` (see [`WalkStart::center_shift`]), alternating `−k` / `+k`,
@@ -1235,15 +1236,16 @@ pub fn detect_pe_overlap(
 /// prefixes would trim are checked too.
 ///
 /// The evidence check accepts when both mates' tails together are improbable for
-/// non-adapter sequence (see [`OverlapEvidence::pair_max_chance`]), or when either tail
-/// alone is. A tail on only one mate is accepted on the probe when the other read ends
-/// exactly at the insert; when it ends short of it, or its side of the library has no
-/// prefix to compare against, the tail is held to the pair rate with nothing from the
-/// other side.
+/// non-adapter sequence (see [`OverlapEvidence::pair_max_chance`]), when either tail
+/// alone is, or when the tails and the mates' prefixes (see `PrefixMatch`) together are
+/// and each tail could be adapter. A tail on only one mate is accepted on the probe when
+/// the other read ends exactly at the insert; when it ends short of it, or its side of the
+/// library has no prefix to compare against, the tail is held to the pair rate with nothing
+/// from the other side.
 ///
 /// A probe with more mismatches than `max_mm_rate` allows, up to
-/// `RELAXED_PROBE_MISMATCH_RATE`, is accepted only on a lone tail, and only if its
-/// first 16 bases meet `max_mm_rate`, which is the `ShiftScreen`'s test.
+/// `RELAXED_PROBE_MISMATCH_RATE`, is accepted only on a lone tail or with the prefixes,
+/// and only if its first 16 bases meet `max_mm_rate`, which is the `ShiftScreen`'s test.
 ///
 /// Split from the shift > 0 case so the negative walk calls it directly, with no sign
 /// branch per shift.
@@ -1265,32 +1267,19 @@ fn try_shift_neg(
     let abs_shift = shift.unsigned_abs();
     let overlap_len = (r2_len - abs_shift).min(r1_len);
     let probe_len = overlap_len.min(diagnostic_len);
-    let max_mm = (probe_len as f64 * max_mm_rate).floor() as usize;
-    let head = probe_len.min(16);
-    let mut mismatches =
-        count_mismatches_ci_bounded(&r1[..head], &r2_rc[abs_shift..abs_shift + head], max_mm);
-    if mismatches > max_mm {
+    let relax = evidence.is_on()
+        && if shift < 0 { !adapter_library.is_empty() } else { mate_prefix_lens != [0, 0] };
+    let r2_probe = &r2_rc[abs_shift..abs_shift + probe_len];
+    let Some((mismatches, relaxed)) =
+        probe_mismatches(&r1[..probe_len], r2_probe, max_mm_rate, relax)
+    else {
         return ProbeOutcome::ProbeFail;
-    }
-    // Only now, as most shifts fail on their first 16 bases.
-    let relaxed_max_mm = if shift < 0 && evidence.is_on() && !adapter_library.is_empty() {
-        ((probe_len as f64 * RELAXED_PROBE_MISMATCH_RATE).floor() as usize).max(max_mm)
-    } else {
-        max_mm
     };
-    mismatches += count_mismatches_ci_bounded(
-        &r1[head..probe_len],
-        &r2_rc[abs_shift + head..abs_shift + probe_len],
-        relaxed_max_mm - mismatches,
-    );
-    if mismatches > relaxed_max_mm {
-        return ProbeOutcome::ProbeFail;
-    }
-    let relaxed = mismatches > max_mm;
-    if shift == 0 && !mate_prefixes_match(r1, r2_rc, 0, mate_prefix_lens) {
+    let insert = r2_len - abs_shift;
+    let prefixes = PrefixMatch::new(r1, r2_rc, insert, mate_prefix_lens);
+    if shift == 0 && !prefixes.within_budget() {
         return ProbeOutcome::EvidenceFail;
     }
-    let insert = r2_len - abs_shift;
     let mut accepted = AcceptedOverlap {
         insert,
         probe_mismatches: mismatches,
@@ -1317,7 +1306,25 @@ fn try_shift_neg(
                 Some(((0, 0), r2_best.unwrap_or_default()))
             }
         };
+        let prefix_chance = if prefixes.compared > 0
+            && could_be_adapter(r1_post, r1_best)
+            && could_be_adapter(r2_post, r2_best)
+        {
+            prefixes.chance()
+        } else {
+            1.0
+        };
+        let with_prefixes = |(mm1, n1): (usize, usize), (mm2, n2): (usize, usize)| {
+            adapter_library.chance(n1, n2, mm1 + mm2) * prefix_chance
+        };
         let tails = match (r1_best, r2_best) {
+            (b1, b2)
+                if prefix_chance < 1.0
+                    && with_prefixes(b1.unwrap_or_default(), b2.unwrap_or_default())
+                        <= evidence.max_chance =>
+            {
+                Some((b1.unwrap_or_default(), b2.unwrap_or_default()))
+            }
             (Some(b1), Some(b2)) if !relaxed && evidence.tails_confirm(adapter_library, b1, b2) => {
                 Some((b1, b2))
             }
@@ -1338,7 +1345,9 @@ fn try_shift_neg(
         };
         accepted.tail_mismatches = mm1 + mm2;
         accepted.tail_compared = n1 + n2;
-        accepted.chance = adapter_library.chance(n1, n2, mm1 + mm2);
+        accepted.chance = with_prefixes((mm1, n1), (mm2, n2));
+    } else if relaxed && prefixes.chance() > evidence.max_chance {
+        return ProbeOutcome::EvidenceFail;
     }
     ProbeOutcome::Accept(accepted)
 }
@@ -1348,7 +1357,8 @@ fn try_shift_neg(
 /// no adapter, and R1 does only when it's the longer read and reads past the insert's
 /// end; those bases must then confirm the overlap on their own, as a tail on one mate does
 /// in `try_shift_neg`. The bases the mates' read-structure prefixes would trim must
-/// match those prefixes.
+/// match those prefixes, and a relaxed probe is accepted only when they, with any tail,
+/// are improbable for unrelated sequence.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn try_shift_pos(
@@ -1366,19 +1376,18 @@ fn try_shift_pos(
     let abs_shift = shift as usize;
     let overlap_len = (r1_len - abs_shift).min(r2_len);
     let probe_len = overlap_len.min(diagnostic_len);
-    let max_mm = (probe_len as f64 * max_mm_rate).floor() as usize;
-    let mismatches = count_mismatches_ci_bounded(
-        &r1[abs_shift..abs_shift + probe_len],
-        &r2_rc[..probe_len],
-        max_mm,
-    );
-    if mismatches > max_mm {
+    let relax = evidence.is_on() && mate_prefix_lens != [0, 0];
+    let r1_probe = &r1[abs_shift..abs_shift + probe_len];
+    let Some((mismatches, relaxed)) =
+        probe_mismatches(r1_probe, &r2_rc[..probe_len], max_mm_rate, relax)
+    else {
         return ProbeOutcome::ProbeFail;
-    }
-    if !mate_prefixes_match(r1, r2_rc, abs_shift, mate_prefix_lens) {
+    };
+    let insert = r2_len + abs_shift;
+    let prefixes = PrefixMatch::new(r1, r2_rc, insert, mate_prefix_lens);
+    if !prefixes.within_budget() {
         return ProbeOutcome::EvidenceFail;
     }
-    let insert = r2_len + abs_shift;
     let mut accepted = AcceptedOverlap {
         insert,
         probe_mismatches: mismatches,
@@ -1388,13 +1397,20 @@ fn try_shift_pos(
         chance: 1.0,
     };
     if insert < r1_len && !adapter_library.is_empty() {
-        let tail =
-            post_cut_best_match(&r1[insert..], &adapter_library.r1_prefixes).unwrap_or_default();
-        if !evidence.tails_confirm(adapter_library, tail, (0, 0)) {
+        let best = post_cut_best_match(&r1[insert..], &adapter_library.r1_prefixes);
+        let tail = best.unwrap_or_default();
+        accepted.chance = adapter_library.chance(tail.1, 0, tail.0);
+        if could_be_adapter(&r1[insert..], best) {
+            accepted.chance *= prefixes.chance();
+        }
+        let confirmed = accepted.chance <= evidence.max_chance
+            || !relaxed && evidence.tails_confirm(adapter_library, tail, (0, 0));
+        if !confirmed {
             return ProbeOutcome::EvidenceFail;
         }
         (accepted.tail_mismatches, accepted.tail_compared) = tail;
-        accepted.chance = adapter_library.chance(tail.1, 0, tail.0);
+    } else if relaxed && prefixes.chance() > evidence.max_chance {
+        return ProbeOutcome::EvidenceFail;
     }
     ProbeOutcome::Accept(accepted)
 }
@@ -1786,43 +1802,87 @@ fn walk_overlap_pos(
     }
 }
 
-/// Whether the bases an overlap at `shift >= 0` would trim as the mates' read-structure
-/// prefixes (`mate_prefix_lens`, indexed by mate) match those prefixes. Such an overlap
-/// has adapter to vouch for it only when the forward read is the longer one and reads
-/// past the insert, and a tandem repeat can pass the probe at a wrong
-/// shift; the mate's prefix, often a random UMI, then won't line up. R1's bases from
-/// `I - mate_prefix_lens[1]` align with the end of `r2_rc`, which is R2's prefix reverse
-/// complemented; R2's last bases align with `R1[shift..mate_prefix_lens[0]]` at the
-/// start of `r2_rc`. True when nothing would be trimmed.
-///
-/// The budget is a quarter of the compared bases, rounded half up: a lone compared base
-/// must match, and two or more allow at least one mismatch. The probe has already passed
-/// at this shift, so these bases need only rule out random sequence, which mismatches
-/// three bases in four, and they sit at the reads' error-prone 3' ends, often only one
-/// or two per read.
-fn mate_prefixes_match(
-    r1: &[u8],
-    r2_rc: &[u8],
-    shift: usize,
-    mate_prefix_lens: [usize; 2],
-) -> bool {
-    let r2_len = r2_rc.len();
-    let insert = r2_len + shift;
-    let r1_to = insert.min(r1.len());
-    let r1_from = (insert - mate_prefix_lens[1].min(r2_len)).min(r1_to);
-    let r2_n = mate_prefix_lens[0].saturating_sub(shift).min(r2_len).min(r1.len() - shift);
-    let compared = (r1_to - r1_from) + r2_n;
-    if compared == 0 {
-        return true;
+/// How well the two copies of the mates' read-structure prefixes agree at an overlap: each
+/// mate reads its own prefix at its start and its partner's, reverse complemented, just
+/// before the insert's end. Prefixes are often random UMIs, so a tandem repeat that passes
+/// the probe at a wrong shift almost never lines them up too.
+#[derive(Debug, Clone, Copy)]
+struct PrefixMatch {
+    mismatches: usize,
+    compared: usize,
+}
+
+impl PrefixMatch {
+    /// Compares the prefixes, `mate_prefix_lens` long by mate, over the bases both copies
+    /// give at `insert`.
+    fn new(r1: &[u8], r2_rc: &[u8], insert: usize, mate_prefix_lens: [usize; 2]) -> Self {
+        if mate_prefix_lens == [0, 0] {
+            return Self { mismatches: 0, compared: 0 };
+        }
+        // Base `i` of the insert is `r1[i]` and `r2_rc[i + r2_rc.len() - insert]`.
+        let from = insert.saturating_sub(r2_rc.len());
+        let to = insert.min(r1.len());
+        let r1_prefix_end = mate_prefix_lens[0].clamp(from, to);
+        let r2_prefix_start = insert.saturating_sub(mate_prefix_lens[1]).clamp(r1_prefix_end, to);
+        let mismatches = |from: usize, to: usize| {
+            let r2_from = from + r2_rc.len() - insert;
+            let r2_bases = &r2_rc[r2_from..r2_from + (to - from)];
+            count_mismatches_ci_bounded(&r1[from..to], r2_bases, to - from)
+        };
+        Self {
+            mismatches: mismatches(from, r1_prefix_end) + mismatches(r2_prefix_start, to),
+            compared: (r1_prefix_end - from) + (to - r2_prefix_start),
+        }
     }
-    let budget = (compared + 2) / 4;
-    let mismatches =
-        count_mismatches_ci_bounded(
-            &r1[r1_from..r1_to],
-            &r2_rc[r1_from - shift..r1_to - shift],
-            budget,
-        ) + count_mismatches_ci_bounded(&r1[shift..shift + r2_n], &r2_rc[..r2_n], budget);
-    mismatches <= budget
+
+    /// Whether at most a quarter of the bases mismatch, rounded half up: a lone base must
+    /// match, and two or more allow at least one mismatch. The probe has already passed, so
+    /// these bases need only rule out random sequence, which mismatches three bases in four,
+    /// and they sit at the reads' error-prone 3' ends, often only one or two per read.
+    fn within_budget(self) -> bool {
+        self.mismatches <= (self.compared + 2) / 4
+    }
+
+    /// Probability that random bases would agree at least this well, each matching with
+    /// probability 1/4; `1.0` when nothing was compared.
+    fn chance(self) -> f64 {
+        let n = self.compared;
+        let mut exactly = 0.25f64.powi(n as i32);
+        let mut at_most = exactly;
+        for mismatches in 1..=self.mismatches {
+            exactly *= 3.0 * (n + 1 - mismatches) as f64 / mismatches as f64;
+            at_most += exactly;
+        }
+        at_most.min(1.0)
+    }
+}
+
+/// Mismatches between the probe's two sides, and whether they're past `max_mm_rate`, or
+/// `None` when the probe fails. With `relax`, a probe whose first 16 bases meet
+/// `max_mm_rate`, which is the `ShiftScreen`'s test, may mismatch at up to
+/// `RELAXED_PROBE_MISMATCH_RATE`.
+#[inline]
+fn probe_mismatches(a: &[u8], b: &[u8], max_mm_rate: f64, relax: bool) -> Option<(usize, bool)> {
+    let max_mm = (a.len() as f64 * max_mm_rate).floor() as usize;
+    let head = a.len().min(16);
+    let mut mismatches = count_mismatches_ci_bounded(&a[..head], &b[..head], max_mm);
+    if mismatches > max_mm {
+        return None;
+    }
+    // Only now, as most shifts fail on their first 16 bases.
+    let limit = if relax {
+        ((a.len() as f64 * RELAXED_PROBE_MISMATCH_RATE).floor() as usize).max(max_mm)
+    } else {
+        max_mm
+    };
+    mismatches += count_mismatches_ci_bounded(&a[head..], &b[head..], limit - mismatches);
+    (mismatches <= limit).then_some((mismatches, mismatches > max_mm))
+}
+
+/// Whether a mate's bases past the cut, scored as `(mismatches, compared)`, could be
+/// adapter: at most a quarter of them mismatch, or there are none.
+fn could_be_adapter(post_cut: &[u8], best: Option<(usize, usize)>) -> bool {
+    post_cut.is_empty() || best.is_some_and(|(mismatches, n)| mismatches * 4 <= n)
 }
 
 /// Returns the best `(mismatch_count, n)` pair across all prefixes in `library` for
@@ -3479,6 +3539,26 @@ mod tests {
             walk_with_library(&rc_r1, &r2, &r1, isize::MIN, Some(1e-4), false, [5, 5]),
             Some(insert)
         );
+    }
+
+    #[test]
+    fn prefix_match_chance_matches_the_binomial_model() {
+        let chance = |mismatches, compared| PrefixMatch { mismatches, compared }.chance();
+        assert_eq!(chance(0, 0), 1.0);
+        assert_eq!(chance(0, 10), 0.25f64.powi(10));
+        assert!((chance(1, 4) - 13.0 / 256.0).abs() < 1e-12);
+        assert!((chance(12, 12) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn prefix_match_compares_each_base_of_a_short_insert_once() {
+        // A 12 bp insert, shorter than the two 8 bp prefixes together.
+        let molecule = make_template(12, 67);
+        let (r1, r2) = synth_pair(&molecule, TRUSEQ_R1, TRUSEQ_R2, 40, 40);
+        let r2_rc = rc_bytes(&r2);
+        let at = |insert| PrefixMatch::new(&r1, &r2_rc, insert, [8, 8]);
+        assert_eq!((at(12).mismatches, at(12).compared), (0, 12));
+        assert!(at(20).mismatches > 4);
     }
 
     #[test]
