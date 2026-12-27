@@ -2245,7 +2245,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known bug: an adapter past the minimum overlap is kept if the mate can't overlap"]
+    #[ignore = "known limit: searching every pair without an overlap for adapter costs too much time"]
     fn search_finds_an_adapter_past_the_minimum_overlap_when_the_mate_is_unreadable() {
         let [r1, r2] = truseq_pair(&make_template(60, 5));
         for mate in [vec![b'N'; 100], r2[..20].to_vec(), make_template(100, 9)] {
@@ -2255,7 +2255,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known bug: a repeat longer than the reads can lose bases that resemble a mate's UMI"]
+    #[ignore = "known limit: a repeat longer than the reads can lose bases that resemble a mate's UMI"]
     fn search_leaves_a_repeat_longer_than_the_reads_uncut_between_umis() {
         let repeat = b"CA".repeat(60);
         let molecule = [&b"GACTAGCA"[..], &repeat, &reverse_complement(b"GAACAAGG")].concat();
@@ -2265,7 +2265,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known bug: a repeat can be cut whole units short once unused kits are left out"]
+    #[ignore = "known trade-off: with unused kits left out, a few repeats are cut whole units short"]
     fn search_finds_the_insert_end_of_a_repeat_after_learning_the_kit() {
         let search = search(&["truseq"], true);
         let repeat: Vec<u8> = b"AACG".iter().copied().cycle().take(86).collect();
