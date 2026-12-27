@@ -2064,7 +2064,11 @@ pub fn load_adapter_fasta_with_names(path: &Path) -> Result<Vec<(String, Vec<u8>
             ));
         }
         validate_adapter_bases(seq).map_err(|m| {
-            anyhow!("Adapter FASTA {path:?} record {}: {m} (sequence {seq:?})", i + 1)
+            anyhow!(
+                "Adapter FASTA {path:?} record {}: {m} (sequence {})",
+                i + 1,
+                String::from_utf8_lossy(seq)
+            )
         })?;
     }
     Ok(out)
@@ -3929,6 +3933,15 @@ mod tests {
     fn user_adapters_of_kits(kits: &[&str]) -> AdapterSet {
         let kits: Vec<String> = kits.iter().map(|kit| kit.to_string()).collect();
         build_adapter_set(&[], &None, &kits, 2).unwrap()
+    }
+
+    #[test]
+    fn an_invalid_fasta_base_is_reported_with_its_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adapters.fa");
+        std::fs::write(&path, ">a\nACGTZA\n").unwrap();
+        let error = load_adapter_fasta_with_names(&path).unwrap_err().to_string();
+        assert!(error.ends_with("invalid base 'Z' at position 4 (sequence ACGTZA)"), "{error}");
     }
 
     #[test]
