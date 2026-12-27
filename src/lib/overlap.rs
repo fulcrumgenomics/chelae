@@ -203,8 +203,8 @@ impl InsertSearch {
             // a search by sequence could only chance-hit the clean read tail.
             return InsertEnds { ends: [Some(insert); 2], overlap };
         }
-        // An insert of at least `overlap_min_length` gives an overlap, so past that a match
-        // by sequence alone could only be a chance one.
+        // An insert of at least `overlap_min_length` gives an overlap, unless a mate is too
+        // short or unreadable, so past that a match by sequence alone is likely by chance.
         let max_k = self.use_pe_overlap.then_some(self.overlap_min_length);
         let mut ends = [None; 2];
         for (i, (mate, end)) in mates.iter().zip(&mut ends).enumerate() {
@@ -2242,6 +2242,45 @@ mod tests {
         let mates = truseq_pair(&molecule).map(|read| read[..100].to_vec());
         assert_eq!(ends_of(&search(&[], true), &mates, [8, 8]), [Some(105); 2]);
         assert_eq!(ends_of(&search(&[], true), &mates, [0, 0]), [None; 2]);
+    }
+
+    #[test]
+    #[ignore = "known bug: an adapter past the minimum overlap is kept if the mate can't overlap"]
+    fn search_finds_an_adapter_past_the_minimum_overlap_when_the_mate_is_unreadable() {
+        let [r1, r2] = truseq_pair(&make_template(60, 5));
+        for mate in [vec![b'N'; 100], r2[..20].to_vec(), make_template(100, 9)] {
+            let ends = ends_of(&search(&["truseq"], true), &[r1.clone(), mate], [0, 0]);
+            assert_eq!(ends[0], Some(60));
+        }
+    }
+
+    #[test]
+    #[ignore = "known bug: a repeat longer than the reads can lose bases that resemble a mate's UMI"]
+    fn search_leaves_a_repeat_longer_than_the_reads_uncut_between_umis() {
+        let repeat = b"CA".repeat(60);
+        let molecule = [&b"GACTAGCA"[..], &repeat, &reverse_complement(b"GAACAAGG")].concat();
+        let mates = truseq_pair(&molecule).map(|read| read[..100].to_vec());
+        let ends = ends_of(&search(&["truseq"], true), &mates, [8, 8]);
+        assert!(ends.iter().all(|end| end.is_none_or(|end| end >= 108)), "{ends:?}");
+    }
+
+    #[test]
+    #[ignore = "known bug: a repeat can be cut whole units short once unused kits are left out"]
+    fn search_finds_the_insert_end_of_a_repeat_after_learning_the_kit() {
+        let search = search(&["truseq"], true);
+        let repeat: Vec<u8> = b"AACG".iter().copied().cycle().take(86).collect();
+        let mates = truseq_pair(&repeat);
+        assert_eq!(ends_of(&search, &mates, [0, 0]), [Some(86); 2]);
+        let mut settings = search.starting_settings(None);
+        let tally = LearningTally {
+            inserts: InsertTally::default(),
+            kit_votes: kit_votes(&[("truseq", KIT_PRUNE_MIN_VOTES)]),
+        };
+        search.learn(&mut settings, &tally, KIT_PRUNE_MIN_VOTES);
+        let mates = mates.each_ref().map(Vec::as_slice);
+        let mut scratch = OverlapScratch::default();
+        let found = search.find(&mates, [(0, 0); 2], [0, 0], &settings, None, &mut scratch);
+        assert_eq!(found.ends, [Some(86); 2]);
     }
 
     #[test]
