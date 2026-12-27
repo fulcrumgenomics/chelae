@@ -335,6 +335,11 @@ impl KitVotes {
             .then(|| self.0.map(|votes| votes * 100 >= total * KIT_KEEP_MIN_PERCENT))
     }
 
+    /// Votes for each kit, indexed as [`ALL_KITS`].
+    pub fn by_kit(&self) -> [u64; ALL_KITS.len()] {
+        self.0
+    }
+
     /// Votes summed over the kits.
     pub fn total(&self) -> u64 {
         self.0.iter().sum()
@@ -3933,6 +3938,15 @@ mod tests {
     fn user_adapters_of_kits(kits: &[&str]) -> AdapterSet {
         let kits: Vec<String> = kits.iter().map(|kit| kit.to_string()).collect();
         build_adapter_set(&[], &None, &kits, 2).unwrap()
+    }
+
+    #[test]
+    fn votes_are_reported_by_kit() {
+        let votes = kit_votes(&[("truseq", 300), ("mgi", 2)]);
+        let counts: Vec<_> = ALL_KITS.iter().map(|kit| kit.name).zip(votes.by_kit()).collect();
+        let expected =
+            [("truseq", 300), ("nextera", 0), ("small-rna", 0), ("aviti", 0), ("mgi", 2)];
+        assert_eq!(counts, expected);
     }
 
     #[test]
