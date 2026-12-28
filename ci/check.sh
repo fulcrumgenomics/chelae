@@ -41,6 +41,7 @@ repo_root=$(cd $(dirname $0)/.. && pwd -P)
 # The same cargo aliases CI runs (see .cargo/config.toml).
 run "Formatting"  "cargo ci-fmt"
 run "Clippy"      "cargo ci-lint"
+run "Library"     "cargo ci-lib"
 run "Unit Tests"  "cargo ci-test"
 
 if [ -z "$failures" ]; then

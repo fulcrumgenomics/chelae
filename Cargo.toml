@@ -54,19 +54,43 @@ path = "src/lib/mod.rs"
 [[bin]]
 name = "chelae"
 path = "src/bin/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The crates that only the `chelae` program needs. Tools that use the library alone set
+# `default-features = false`.
+cli = [
+    "dep:bgzf",
+    "dep:bytemuck",
+    "dep:clap",
+    "dep:crossbeam-channel",
+    "dep:enum_dispatch",
+    "dep:env_logger",
+    "dep:fgoxide",
+    "dep:memchr",
+    "dep:mimalloc",
+    "dep:oneshot",
+    "dep:read-structure",
+    "dep:seq_io",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:zlib-rs",
+    "flate2/zlib-rs",
+]
 
 [dependencies]
 anyhow = "1.0.104"
-bgzf = "0.3"
-bytemuck = "1.25.0"
-clap = { version = "4.6.0", features = ["derive"] }
-crossbeam-channel = "0.5"
-enum_dispatch = "0.3.13"
-env_logger = "0.11.10"
-fgoxide = "0.6.0"
-flate2 = { version = "1.1.9", features = ["zlib-rs"] }  # Pure-Rust backend; ties or edges out zlib-ng with no C toolchain dependency
+bgzf = { version = "0.3", optional = true }
+bytemuck = { version = "1.25.0", optional = true }
+clap = { version = "4.6.0", features = ["derive"], optional = true }
+crossbeam-channel = { version = "0.5", optional = true }
+enum_dispatch = { version = "0.3.13", optional = true }
+env_logger = { version = "0.11.10", optional = true }
+fgoxide = { version = "0.7.0", optional = true }
+flate2 = "1.1.9"  # `cli` selects the `zlib-rs` backend. Pure-Rust backend; ties or edges out zlib-ng with no C toolchain dependency
 log = "0.4.29"
-memchr = "2.8"
+memchr = { version = "2.8", optional = true }
 # Direct dep on zlib-rs so we can opt into the `avx512` feature; flate2's `zlib-rs`
 # feature pulls zlib-rs transitively but doesn't expose a passthrough. Cargo unions
 # our features with flate2's. We mirror flate2's posture (default-features=false,
@@ -74,13 +98,13 @@ memchr = "2.8"
 # enables a VPCLMULQDQ-using CRC kernel that dispatches at runtime via
 # `is_x86_feature_detected!`, so the binary remains portable across x86_64 levels
 # and the feature is a no-op on aarch64.
-zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator", "avx512"] }
-mimalloc = { version = "0.1.48", default-features = false }
-oneshot = { version = "0.2", features = ["std"] }
-read-structure = "0.3.0"
-seq_io = "0.3.1"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0"
+zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator", "avx512"], optional = true }
+mimalloc = { version = "0.1.48", default-features = false, optional = true }
+oneshot = { version = "0.2", features = ["std"], optional = true }
+read-structure = { version = "0.3.0", optional = true }
+seq_io = { version = "0.3.1", optional = true }
+serde = { version = "1.0.228", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
 wide = "1.7"
 
 [dev-dependencies]
