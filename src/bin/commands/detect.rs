@@ -23,19 +23,20 @@
 //! back into `chelae trim --adapter-fasta`.
 
 use crate::commands::command::Command;
-use crate::commands::trim::{
-    Adapter, InsertTally, OverlapAdapterLibrary, OverlapEvidence, OverlapScratch, QualityTrim,
-    WalkStart, count_mismatches_ci_bounded, cut_right_quality_position, detect_pe_overlap,
-    find_adapter_3prime, find_polyx_tail_len, load_adapter_fasta_with_names,
-    validate_adapter_bases,
-};
+use crate::commands::trim::{QualityTrim, cut_right_quality_position, find_polyx_tail_len};
 use crate::commands::utils::{
     BUFFER_SIZE, PairingRule, SplitNameCheck, aggregate_errors, check_at_most_two,
-    check_dash_at_most_once, check_distinct_inputs, default_dash, fmt_count, pull_pair_interleaved,
+    check_dash_at_most_once, check_distinct_inputs, default_dash, pull_pair_interleaved,
     read_ahead_fastq_input, resolve_inputs, sniff_single_input,
 };
 use anyhow::{Result, anyhow};
 use chelae_lib::adapter_db::ALL_KITS;
+use chelae_lib::fmt_count;
+use chelae_lib::overlap::{
+    Adapter, InsertTally, OverlapAdapterLibrary, OverlapEvidence, OverlapScratch, WalkStart,
+    count_mismatches_ci_bounded, detect_pe_overlap, find_adapter_3prime,
+    load_adapter_fasta_with_names, validate_adapter_bases,
+};
 use clap::Parser;
 use fgoxide::io::Io;
 use fgoxide::iter::ChunkedReadAheadIterator;
