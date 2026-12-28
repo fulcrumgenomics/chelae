@@ -166,7 +166,8 @@ impl InsertSearch {
         tally: Option<&mut LearningTally>,
         scratch: &mut OverlapScratch,
     ) -> InsertEnds {
-        let overlap = if self.use_pe_overlap {
+        let is_pair = self.use_pe_overlap && mates.len() == 2;
+        let overlap = if is_pair {
             // The probe reads the reverse-complemented mate's bases just before the
             // insert's end, late in that read, where a read whose quality fades is worst;
             // so that's the mate with the larger share of Q20 bases (R2 on a tie).
@@ -205,7 +206,7 @@ impl InsertSearch {
         }
         // An insert of at least `overlap_min_length` gives an overlap, so past that a match
         // by sequence alone could only be a chance one.
-        let max_k = self.use_pe_overlap.then_some(self.overlap_min_length);
+        let max_k = is_pair.then_some(self.overlap_min_length);
         let mut ends = [None; 2];
         for (i, (mate, end)) in mates.iter().zip(&mut ends).enumerate() {
             *end = find_best_adapter_match(
@@ -2170,6 +2171,19 @@ mod tests {
         let mates = truseq_pair(&make_template(20, 5));
         assert_eq!(ends_of(&search(&[], true), &mates, [0, 0]), [None; 2]);
         assert_eq!(ends_of(&search(&["truseq"], true), &mates, [0, 0]), [Some(20); 2]);
+    }
+
+    #[test]
+    fn search_finds_an_adapter_at_any_base_of_a_single_read() {
+        let [read, _] = truseq_pair(&make_template(70, 5));
+        for use_pe_overlap in [true, false] {
+            let search = search(&["truseq"], use_pe_overlap);
+            let settings = search.starting_settings(None);
+            let q20 = [(100, 100), (0, 0)];
+            let mut scratch = OverlapScratch::default();
+            let found = search.find(&[&read], q20, [0, 0], &settings, None, &mut scratch);
+            assert_eq!(found.ends, [Some(70), None]);
+        }
     }
 
     #[test]
