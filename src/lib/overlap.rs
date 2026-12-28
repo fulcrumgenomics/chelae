@@ -204,9 +204,10 @@ impl InsertSearch {
             // a search by sequence could only chance-hit the clean read tail.
             return InsertEnds { ends: [Some(insert); 2], overlap };
         }
-        // An insert of at least `overlap_min_length` gives an overlap, so past that a match
-        // by sequence alone could only be a chance one.
-        let max_k = is_pair.then_some(self.overlap_min_length);
+        // Mates of at least `overlap_min_length` overlap on any longer insert that ends in
+        // them, so past that a match by sequence alone could only be a chance one.
+        let can_overlap = is_pair && mates.iter().all(|mate| mate.len() >= self.overlap_min_length);
+        let max_k = can_overlap.then_some(self.overlap_min_length);
         let mut ends = [None; 2];
         for (i, (mate, end)) in mates.iter().zip(&mut ends).enumerate() {
             *end = find_best_adapter_match(

@@ -85,7 +85,7 @@ If a downstream reader closes stdout before chelae has finished (e.g. `chelae tr
 `chelae trim` runs these steps in one pass:
 
 1. Poly-G 3' trim (on by default)
-2. Adapter trimming: paired-end overlap detection, confirmed against the adapter sequences given with `--kit`, `--adapter-sequence` or `--adapter-fasta`, which are also searched for directly in single-end reads and in inserts too short to overlap
+2. Adapter trimming: paired-end overlap detection, confirmed against the adapter sequences given with `--kit`, `--adapter-sequence` or `--adapter-fasta`, which are also searched for directly in single-end reads, in inserts too short to overlap, and in pairs with a read too short to overlap
 3. [Read-structure](https://github.com/fulcrumgenomics/fgbio/wiki/Read-Structures) based hard-trim and UMI extraction, after adapter trimming so that tail-skip segments act on the cleaned template. When a pair reads through, each read also loses the reverse complement of its mate's UMI and skip bases from its 3' end (see [Read-structures on paired-end reads](#read-structures-on-paired-end-reads))
 4. Optional poly-X 3' trim (`--trim-polyx`)
 5. Optional 5'→3' and/or 3'→5' sliding-window quality trim
@@ -236,7 +236,7 @@ These options change only each read's header line, never which bases are trimmed
 | `-k, --kit <NAME>...`               | Built-in kit preset; repeatable. Known: `truseq`, `nextera`, `small-rna`, `aviti`, `mgi` (alias `dnbseq`), `all` | —       |
 | `-a, --adapter-sequence <SEQ>...`   | 3' adapter sequence(s); 1 for SE, 1 or 2 for PE (R1, R2); ACGT or IUPAC                                      | —       |
 | `-f, --adapter-fasta <PATH>`        | FASTA of adapter sequences; best match is trimmed                                                            | —       |
-| `--adapter-min-length <N>`          | Minimum match length when searching the 3' end for an adapter sequence (SE mode; PE mode only for inserts < `overlap-min-length`) | `6`     |
+| `--adapter-min-length <N>`          | Minimum match length when searching the 3' end for an adapter sequence (SE mode; PE mode only for inserts or reads < `overlap-min-length`) | `6`     |
 | `--adapter-mismatch-rate <0..1>`    | Max fraction of mismatches when matching adapter against the 3' end (default ≈ 1 mismatch / 8 bases)         | `0.125` |
 
 #### Paired-end overlap detection

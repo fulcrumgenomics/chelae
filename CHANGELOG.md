@@ -16,6 +16,10 @@ versioned entry stamped with the release date; new entries should go under
 - The library has an `overlap` module, which finds where the insert ends in each read of a pair, from the mates' overlap and from adapter sequence, exactly as `chelae trim` does. Other Rust tools can call it to trim adapters from reads they process themselves.
 - The crates that only the `chelae` program needs are behind a `cli` feature, on by default. A tool that uses the library can set `default-features = false` to leave them out.
 
+### Fixed
+
+- `chelae trim` now trims a pair when one of its reads is shorter than `--overlap-min-length`, such as a 28 bp read of a cell barcode and UMI. Such a pair can't be found to overlap, but the adapters given were still searched for only in each read's first `--overlap-min-length` bases, so the longer read kept its adapter. They are now searched for in the whole read, as in single-end reads.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
