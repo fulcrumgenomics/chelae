@@ -2,6 +2,11 @@
 //! and from adapter sequence. `chelae trim` and `chelae detect` are built on it, and so can
 //! be other tools that need the insert's end in reads they trim themselves.
 //!
+//! [`InsertSearch::find`] is the entry point. Take a run's first [`OverlapSettings`] from
+//! [`InsertSearch::starting_settings`], pass each early pair a [`LearningTally`], then call
+//! [`InsertSearch::learn`] to estimate the insert size and leave out kits the library
+//! doesn't use.
+//!
 //! # PE-overlap detection
 //!
 //! [`detect_pe_overlap`] probes signed shifts (`shift = I − r2.len()`) outward from a
@@ -62,19 +67,178 @@ const NEAR_WALK_SHIFTS: isize = 4;
 /// probe this well with probability around 1e-14.
 const RELAXED_PROBE_MISMATCH_RATE: f64 = 0.30;
 
+/// How to find where the insert ends in each read of a pair, or in a single read.
+#[derive(Debug, Clone)]
+pub struct InsertSearch {
+    /// Adapters to search for by sequence, and to check overlaps against besides the
+    /// built-in kits'.
+    pub adapters: AdapterSet,
+    /// Whether to look for the insert's end from the overlap of a pair's mates.
+    pub use_pe_overlap: bool,
+    /// Fewest overlapping bases that count as an overlap.
+    pub overlap_min_length: usize,
+    /// Most mismatches, as a fraction of the overlapping bases compared.
+    pub overlap_max_mismatch_rate: f64,
+    /// Most overlapping bases to compare.
+    pub overlap_diagnostic_length: usize,
+    /// How surely the bases past an overlap must be adapter.
+    pub overlap_evidence: OverlapEvidence,
+    /// Whether to also find inserts longer than the reads, for a histogram; it never
+    /// changes [`InsertEnds::ends`].
+    pub insert_size_stats: bool,
+    /// Fewest adapter bases that count as a match by sequence.
+    pub adapter_min_length: usize,
+    /// Most mismatches in a match by sequence, as a fraction of its bases.
+    pub adapter_mismatch_rate: f64,
+}
+
+/// Where the insert ends in each read, as [`InsertSearch::find`] found it.
+#[derive(Debug, Clone, Copy)]
+pub struct InsertEnds {
+    /// The end of the insert in each mate, `None` where it wasn't found. It may be past the
+    /// end of the read, when the insert is a few bases longer.
+    pub ends: [Option<usize>; 2],
+    /// The mates' overlap.
+    pub overlap: WalkResult,
+}
+
+impl InsertSearch {
+    /// The settings a run starts with: overlaps are checked against every kit, and are
+    /// walked from `expected_insert_size` or, without one, from the shortest insert.
+    pub fn starting_settings(&self, expected_insert_size: Option<usize>) -> OverlapSettings {
+        let prefixes = EvidencePrefixes::new(&self.adapters);
+        let walk_start = match expected_insert_size {
+            Some(insert) => WalkStart::Insert(insert),
+            None if self.use_pe_overlap => WalkStart::Estimating,
+            None => WalkStart::Ascending,
+        };
+        OverlapSettings {
+            walk_start,
+            learning: walk_start == WalkStart::Estimating || self.prunes_kits(&prefixes),
+            evidence_libraries: Arc::new(prefixes.libraries(&[true; ALL_KITS.len()])),
+        }
+    }
+
+    /// Updates `settings` with what `tally` holds of a run's first `pairs` pairs, and ends
+    /// learning.
+    pub fn learn(&self, settings: &mut OverlapSettings, tally: &LearningTally, pairs: u64) {
+        settings.learning = false;
+        if settings.walk_start == WalkStart::Estimating {
+            settings.walk_start = match tally.inserts.mean_insert() {
+                Some(insert) => {
+                    info!(
+                        "Estimated insert size of {insert} bp from the first {} pairs",
+                        fmt_count(pairs)
+                    );
+                    WalkStart::Insert(insert)
+                }
+                None => {
+                    info!(
+                        "Too few overlapping pairs among the first {} to estimate the insert \
+                         size; searching for overlaps from the shortest insert",
+                        fmt_count(pairs)
+                    );
+                    WalkStart::Ascending
+                }
+            };
+        }
+        let prefixes = EvidencePrefixes::new(&self.adapters);
+        if self.prunes_kits(&prefixes)
+            && let Some(libraries) = prefixes.pruned_libraries(&tally.kit_votes, pairs)
+        {
+            settings.evidence_libraries = Arc::new(libraries);
+        }
+    }
+
+    /// Finds the end of the insert in each of `mates`, one read or a pair.
+    ///
+    /// `q20_of_total` is each mate's count of bases of at least Q20 and of all bases.
+    /// `mate_prefix_lens` is how many bases, such as a UMI, each mate has ahead of its
+    /// template: when the pair reads through, those bases of a mate are the last ones of
+    /// the other mate's insert. A `tally` counts the pair towards [`Self::learn`].
+    pub fn find(
+        &self,
+        mates: &[&[u8]],
+        q20_of_total: [(u64, u64); 2],
+        mate_prefix_lens: [usize; 2],
+        settings: &OverlapSettings,
+        tally: Option<&mut LearningTally>,
+        scratch: &mut OverlapScratch,
+    ) -> InsertEnds {
+        let overlap = if self.use_pe_overlap {
+            // The probe reads the reverse-complemented mate's bases just before the
+            // insert's end, late in that read, where a read whose quality fades is worst;
+            // so that's the mate with the larger share of Q20 bases (R2 on a tie).
+            let [(q20_r1, len_r1), (q20_r2, len_r2)] = q20_of_total;
+            let rc_mate = if q20_r1 * len_r2 > q20_r2 * len_r1 { 0 } else { 1 };
+            let fwd_mate = 1 - rc_mate;
+            // The shift is defined as `I − len`, `len` the reverse-complemented mate's.
+            let center_shift = settings.walk_start.center_shift(mates[rc_mate].len());
+            detect_pe_overlap(
+                mates[fwd_mate],
+                mates[rc_mate],
+                self.overlap_min_length,
+                self.overlap_max_mismatch_rate,
+                self.overlap_diagnostic_length,
+                &settings.evidence_libraries[rc_mate],
+                center_shift,
+                self.insert_size_stats,
+                [mate_prefix_lens[fwd_mate], mate_prefix_lens[rc_mate]],
+                self.overlap_evidence,
+                self.overlap_evidence.trust_max_chance(),
+                scratch,
+            )
+        } else {
+            WalkResult { inferred_insert: None, histogram_insert: None }
+        };
+        if let Some(insert) = overlap.inferred_insert {
+            if let Some(tally) = tally {
+                tally.inserts.record(insert);
+                if settings.learning {
+                    tally.kit_votes.record(mates, insert);
+                }
+            }
+            // The overlap's combined R1 and R2 evidence already found the insert's end;
+            // a search by sequence could only chance-hit the clean read tail.
+            return InsertEnds { ends: [Some(insert); 2], overlap };
+        }
+        // An insert of at least `overlap_min_length` gives an overlap, so past that a match
+        // by sequence alone could only be a chance one.
+        let max_k = self.use_pe_overlap.then_some(self.overlap_min_length);
+        let mut ends = [None; 2];
+        for (i, (mate, end)) in mates.iter().zip(&mut ends).enumerate() {
+            *end = find_best_adapter_match(
+                mate,
+                self.adapters.for_mate(i),
+                self.adapter_min_length,
+                self.adapter_mismatch_rate,
+                max_k,
+            );
+        }
+        InsertEnds { ends, overlap }
+    }
+
+    /// Whether [`Self::learn`] may leave kits out of the evidence check.
+    fn prunes_kits(&self, prefixes: &EvidencePrefixes) -> bool {
+        self.use_pe_overlap
+            && self.overlap_evidence.is_on()
+            && ALL_KITS.iter().any(|kit| !prefixes.covers(kit))
+    }
+}
+
 /// PE-overlap settings the reader stamps on a batch from its position in the input, so a
 /// pair's result never depends on which worker handles it or when.
 #[derive(Debug, Clone, Default)]
 pub struct OverlapSettings {
     /// Where the walk starts for every pair in the batch.
-    pub walk_start: WalkStart,
+    walk_start: WalkStart,
     /// Whether the reader learns from this batch, so its worker reports a
     /// [`LearningTally`]: one of the first of a run that estimates
     /// the insert size or may leave kits out of the evidence check.
     pub learning: bool,
     /// Adapter prefixes for the evidence check (see `EvidencePrefixes::libraries`),
     /// indexed by the mate the walk reverse-complements.
-    pub evidence_libraries: Arc<[OverlapAdapterLibrary; 2]>,
+    evidence_libraries: Arc<[OverlapAdapterLibrary; 2]>,
 }
 
 /// What a learning batch shows the reader.
@@ -170,6 +334,11 @@ impl KitVotes {
             .then(|| self.0.map(|votes| votes * 100 >= total * KIT_KEEP_MIN_PERCENT))
     }
 
+    /// Votes for each kit, indexed as [`ALL_KITS`].
+    pub fn by_kit(&self) -> [u64; ALL_KITS.len()] {
+        self.0
+    }
+
     /// Votes summed over the kits.
     pub fn total(&self) -> u64 {
         self.0.iter().sum()
@@ -193,7 +362,7 @@ impl AdapterSet {
     }
 
     /// Returns the adapter list for mate index `i` (0 = R1, 1 = R2).
-    pub fn for_mate(&self, i: usize) -> &[Adapter] {
+    fn for_mate(&self, i: usize) -> &[Adapter] {
         if i == 0 { &self.r1 } else { &self.r2 }
     }
 }
@@ -295,7 +464,7 @@ impl OverlapEvidence {
 
     /// Whether the check is on. A probe past `--overlap-max-mismatch-rate` is only ever
     /// accepted on its evidence.
-    pub fn is_on(&self) -> bool {
+    fn is_on(&self) -> bool {
         self.max_chance < 1.0
     }
 
@@ -332,7 +501,7 @@ impl OverlapEvidence {
 /// (`--adapter-sequence`, `--adapter-fasta`, `--kit`), so custom adapters also produce
 /// evidence. A run's learning batches may show that some kits can be left out (see
 /// [`Self::pruned_libraries`]); the user's prefixes are always kept.
-pub struct EvidencePrefixes {
+struct EvidencePrefixes {
     /// The user's prefixes (see [`Self::prefix_of`]) for R1 and R2.
     user: [Vec<Vec<u8>>; 2],
 }
@@ -340,7 +509,7 @@ pub struct EvidencePrefixes {
 impl EvidencePrefixes {
     /// Collects the prefixes of the user's adapters, `user_adapters` holding every
     /// `--adapter-sequence`, `--adapter-fasta` and `--kit` adapter by mate.
-    pub fn new(user_adapters: &AdapterSet) -> Self {
+    fn new(user_adapters: &AdapterSet) -> Self {
         let user = [&user_adapters.r1, &user_adapters.r2].map(|adapters| {
             let mut prefixes: Vec<Vec<u8>> =
                 adapters.iter().filter_map(|adapter| Self::prefix_of(&adapter.bytes)).collect();
@@ -355,11 +524,7 @@ impl EvidencePrefixes {
     /// to keep every kit: there are too few votes to tell, or every kit they'd drop is
     /// also the user's. Logs the decision, `pairs` being how many pairs the learning
     /// batches held.
-    pub fn pruned_libraries(
-        &self,
-        votes: &KitVotes,
-        pairs: u64,
-    ) -> Option<[OverlapAdapterLibrary; 2]> {
+    fn pruned_libraries(&self, votes: &KitVotes, pairs: u64) -> Option<[OverlapAdapterLibrary; 2]> {
         let Some(kept_kits) = votes.kept_kits() else {
             info!(
                 "Too few adapter read-throughs ({}) among the first {} pairs to tell which \
@@ -400,7 +565,7 @@ impl EvidencePrefixes {
 
     /// The libraries for walks that reverse-complement R1 (at 0) and R2 (at 1): the
     /// prefixes of each kit `kept_kits` (indexed as [`ALL_KITS`]) keeps, and the user's.
-    pub fn libraries(&self, kept_kits: &[bool; ALL_KITS.len()]) -> [OverlapAdapterLibrary; 2] {
+    fn libraries(&self, kept_kits: &[bool; ALL_KITS.len()]) -> [OverlapAdapterLibrary; 2] {
         let [mut r1, mut r2] = self.user.clone();
         for (kit, _) in ALL_KITS.iter().zip(kept_kits).filter(|&(_, &kept)| kept) {
             r1.extend(Self::prefix_of(kit.seq_r1));
@@ -416,7 +581,7 @@ impl EvidencePrefixes {
 
     /// Whether every one of `kit`'s prefixes is also the user's, so the libraries are the
     /// same with or without the kit.
-    pub fn covers(&self, kit: &KitAdapter) -> bool {
+    fn covers(&self, kit: &KitAdapter) -> bool {
         [Some(kit.seq_r1), kit.seq_r2].iter().zip(&self.user).all(|(adapter, user)| {
             adapter.and_then(Self::prefix_of).is_none_or(|prefix| user.contains(&prefix))
         })
@@ -967,7 +1132,7 @@ pub fn find_adapter_3prime(
 /// pipeline to constrain the fallback search to inserts shorter than `--overlap-min-length`
 /// — anything past that would have been caught by the overlap probe, so a sequence-only
 /// hit there is by construction a chance match on random read tail.
-pub fn find_best_adapter_match(
+fn find_best_adapter_match(
     read: &[u8],
     adapters: &[Adapter],
     min_length: usize,
@@ -1918,6 +2083,85 @@ fn reverse_complement(seq: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search with `chelae trim`'s defaults and the adapters of `kits`.
+    fn search(kits: &[&str], use_pe_overlap: bool) -> InsertSearch {
+        let kits: Vec<String> = kits.iter().map(|kit| kit.to_string()).collect();
+        InsertSearch {
+            adapters: build_adapter_set(&[], &None, &kits, 2).unwrap(),
+            use_pe_overlap,
+            overlap_min_length: 30,
+            overlap_max_mismatch_rate: 0.1,
+            overlap_diagnostic_length: 64,
+            overlap_evidence: DEFAULT_EVIDENCE,
+            insert_size_stats: false,
+            adapter_min_length: 6,
+            adapter_mismatch_rate: 0.125,
+        }
+    }
+
+    /// The first 100 bases each mate reads from `molecule` and past it into TruSeq adapter.
+    fn truseq_pair(molecule: &[u8]) -> [Vec<u8>; 2] {
+        let truseq = &crate::adapter_db::TRUSEQ;
+        let read = |molecule: &[u8], adapter: &[u8]| {
+            let mut read = [molecule, adapter].concat();
+            read.resize(100, b'G');
+            read
+        };
+        [read(molecule, truseq.seq_r1), read(&rc_bytes(molecule), truseq.seq_r2.unwrap())]
+    }
+
+    /// The insert ends `search` finds in a pair with its starting settings.
+    fn ends_of(
+        search: &InsertSearch,
+        mates: &[Vec<u8>; 2],
+        prefixes: [usize; 2],
+    ) -> [Option<usize>; 2] {
+        let mates = mates.each_ref().map(Vec::as_slice);
+        let settings = search.starting_settings(None);
+        let mut scratch = OverlapScratch::default();
+        search.find(&mates, [(0, 0); 2], prefixes, &settings, None, &mut scratch).ends
+    }
+
+    #[test]
+    fn search_finds_an_insert_end_from_the_overlap_without_a_kit() {
+        let mates = truseq_pair(&make_template(70, 5));
+        assert_eq!(ends_of(&search(&[], true), &mates, [0, 0]), [Some(70); 2]);
+    }
+
+    #[test]
+    fn search_finds_an_insert_too_short_to_overlap_only_with_its_kit() {
+        let mates = truseq_pair(&make_template(20, 5));
+        assert_eq!(ends_of(&search(&[], true), &mates, [0, 0]), [None; 2]);
+        assert_eq!(ends_of(&search(&["truseq"], true), &mates, [0, 0]), [Some(20); 2]);
+    }
+
+    #[test]
+    fn search_finds_an_insert_end_past_the_reads_within_the_mate_prefixes() {
+        let molecule = make_template(105, 5);
+        let mates = truseq_pair(&molecule).map(|read| read[..100].to_vec());
+        assert_eq!(ends_of(&search(&[], true), &mates, [8, 8]), [Some(105); 2]);
+        assert_eq!(ends_of(&search(&[], true), &mates, [0, 0]), [None; 2]);
+    }
+
+    #[test]
+    fn learning_sets_the_walk_start_and_leaves_out_unused_kits() {
+        let search = search(&[], true);
+        let mut settings = search.starting_settings(None);
+        let mut tally = LearningTally::default();
+        let mut scratch = OverlapScratch::default();
+        for seed in 0..KIT_PRUNE_MIN_VOTES {
+            let mates = truseq_pair(&make_template(70, seed + 1));
+            let mates = mates.each_ref().map(Vec::as_slice);
+            search.find(&mates, [(0, 0); 2], [0, 0], &settings, Some(&mut tally), &mut scratch);
+        }
+        assert!(settings.learning);
+        assert_eq!(settings.evidence_libraries[1].r1_prefixes.len(), ALL_KITS.len());
+        search.learn(&mut settings, &tally, KIT_PRUNE_MIN_VOTES);
+        assert!(!settings.learning);
+        assert_eq!(settings.walk_start, WalkStart::Insert(70));
+        assert_eq!(settings.evidence_libraries[1].r1_prefixes, [TRUSEQ_R1[..16].to_vec()]);
+    }
 
     /// Test wrapper that supplies an ephemeral `OverlapScratch`. Uses `usize::MAX` for the
     /// diagnostic-length knob and an empty adapter library so legacy tests continue to
@@ -3505,6 +3749,15 @@ mod tests {
     fn user_adapters_of_kits(kits: &[&str]) -> AdapterSet {
         let kits: Vec<String> = kits.iter().map(|kit| kit.to_string()).collect();
         build_adapter_set(&[], &None, &kits, 2).unwrap()
+    }
+
+    #[test]
+    fn votes_are_reported_by_kit() {
+        let votes = kit_votes(&[("truseq", 300), ("mgi", 2)]);
+        let counts: Vec<_> = ALL_KITS.iter().map(|kit| kit.name).zip(votes.by_kit()).collect();
+        let expected =
+            [("truseq", 300), ("nextera", 0), ("small-rna", 0), ("aviti", 0), ("mgi", 2)];
+        assert_eq!(counts, expected);
     }
 
     #[test]

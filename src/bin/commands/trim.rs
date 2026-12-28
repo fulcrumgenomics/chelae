@@ -46,12 +46,11 @@ use crate::commands::utils::{
 };
 use anyhow::{Result, anyhow};
 use bgzf::{CompressionLevel, Compressor};
-use chelae_lib::adapter_db::{ALL_KITS, expand_kit_name};
+use chelae_lib::adapter_db::expand_kit_name;
 use chelae_lib::fmt_count;
 use chelae_lib::overlap::{
-    AdapterSet, EvidencePrefixes, LearningTally, OverlapEvidence, OverlapScratch, OverlapSettings,
-    WalkResult, WalkStart, build_adapter_set, detect_pe_overlap, find_best_adapter_match,
-    validate_adapter_bases,
+    InsertEnds, InsertSearch, LearningTally, OverlapEvidence, OverlapScratch, OverlapSettings,
+    WalkResult, build_adapter_set, validate_adapter_bases,
 };
 use clap::{Parser, ValueEnum};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -65,7 +64,6 @@ use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use wide::{i8x16, u8x16, u8x32};
@@ -934,8 +932,6 @@ impl Command for Trim {
         let polyg_min_run: Option<usize> =
             if self.trim_polyg == 0 { None } else { Some(self.trim_polyg) };
 
-        let evidence_prefixes = EvidencePrefixes::new(&adapters);
-
         // Mate i's serialized bytes land in output slot `output_index[i]`: identity when
         // outputs are split one-per-mate, all zeros when a single output interleaves both
         // mates. Only the first `num_mates` entries are ever read.
@@ -975,15 +971,17 @@ impl Command for Trim {
                 [r1, r2] => [template_prefix_len(r1), template_prefix_len(r2)],
                 _ => [0, 0],
             },
-            adapters,
-            use_pe_overlap: !self.no_overlap_detection && num_mates == 2,
-            overlap_min_length: self.overlap_min_length,
-            overlap_max_mismatch_rate: self.overlap_max_mismatch_rate,
-            overlap_diagnostic_length: self.overlap_diagnostic_length,
-            overlap_evidence: OverlapEvidence::new(self.overlap_evidence_fpr),
-            insert_size_stats: self.insert_size_stats,
-            adapter_min_length: self.adapter_min_length,
-            adapter_mismatch_rate: self.adapter_mismatch_rate,
+            insert_search: InsertSearch {
+                adapters,
+                use_pe_overlap: !self.no_overlap_detection && num_mates == 2,
+                overlap_min_length: self.overlap_min_length,
+                overlap_max_mismatch_rate: self.overlap_max_mismatch_rate,
+                overlap_diagnostic_length: self.overlap_diagnostic_length,
+                overlap_evidence: OverlapEvidence::new(self.overlap_evidence_fpr),
+                insert_size_stats: self.insert_size_stats,
+                adapter_min_length: self.adapter_min_length,
+                adapter_mismatch_rate: self.adapter_mismatch_rate,
+            },
             polyg_min_run,
             polyx_min_run: self.trim_polyx,
             quality_trim_3p: self.quality_trim_3p,
@@ -1061,19 +1059,7 @@ impl Command for Trim {
             let mut next_progress_log = LOG_EVERY;
             let mut batches_submitted = 0usize;
             debug_assert!(self.learning_batches > 0);
-            let walk_start = match self.expected_insert_size {
-                Some(insert) => WalkStart::Insert(insert),
-                None if cfg.use_pe_overlap => WalkStart::Estimating,
-                None => WalkStart::Ascending,
-            };
-            let prune_kits = cfg.use_pe_overlap
-                && cfg.overlap_evidence.is_on()
-                && ALL_KITS.iter().any(|kit| !evidence_prefixes.covers(kit));
-            let mut overlap = OverlapSettings {
-                walk_start,
-                learning: walk_start == WalkStart::Estimating || prune_kits,
-                evidence_libraries: Arc::new(evidence_prefixes.libraries(&[true; ALL_KITS.len()])),
-            };
+            let mut overlap = cfg.insert_search.starting_settings(self.expected_insert_size);
             // Collect every error that surfaces during the run. Channel-closed errors
             // (from `submit_batch`) are often a *symptom* of a worker/writer failure
             // that closed the channel; we keep them all and pick the most-specific one
@@ -1093,34 +1079,8 @@ impl Command for Trim {
                 // fixed by batch index, never by timing, so the output doesn't depend on
                 // thread scheduling; the price is this one wait for the learning batches.
                 if overlap.learning && batches_submitted == self.learning_batches {
-                    overlap.learning = false;
                     let tally = receive_tallies(&tally_rx, batches_submitted);
-                    if overlap.walk_start == WalkStart::Estimating {
-                        overlap.walk_start = match tally.inserts.mean_insert() {
-                            Some(insert) => {
-                                info!(
-                                    "Estimated insert size of {insert} bp from the first {} pairs",
-                                    fmt_count(records_read)
-                                );
-                                WalkStart::Insert(insert)
-                            }
-                            None => {
-                                info!(
-                                    "Too few overlapping pairs among the first {} to estimate \
-                                     the insert size; searching for overlaps from the shortest \
-                                     insert",
-                                    fmt_count(records_read)
-                                );
-                                WalkStart::Ascending
-                            }
-                        };
-                    }
-                    if prune_kits
-                        && let Some(libraries) =
-                            evidence_prefixes.pruned_libraries(&tally.kit_votes, records_read)
-                    {
-                        overlap.evidence_libraries = Arc::new(libraries);
-                    }
+                    cfg.insert_search.learn(&mut overlap, &tally, records_read);
                 }
                 if records_read >= next_progress_log {
                     info!(
@@ -1644,20 +1604,9 @@ struct PipelineConfig {
     /// complement of the mate's UMI and skip bases rather than template. The overlap walk
     /// also probes inserts that are only these few bases longer than a read.
     mate_prefix_lens: [usize; 2],
-    adapters: AdapterSet,
-    use_pe_overlap: bool,
-    overlap_min_length: usize,
-    overlap_max_mismatch_rate: f64,
-    overlap_diagnostic_length: usize,
-    /// `--overlap-evidence-fpr`.
-    overlap_evidence: OverlapEvidence,
-    /// Whether to compute and emit a paired-end insert-size distribution. When true, a
-    /// pair the trim's overlap walk finds nothing for is also walked over the remaining
-    /// positive shifts, so the histogram covers inserts longer than the reads; the trim
-    /// is unchanged (see [`detect_pe_overlap`]).
-    insert_size_stats: bool,
-    adapter_min_length: usize,
-    adapter_mismatch_rate: f64,
+    /// How the end of the insert is found in each read; its `insert_size_stats` is on with
+    /// `--insert-size-stats`.
+    insert_search: InsertSearch,
     polyg_min_run: Option<usize>,
     polyx_min_run: Option<usize>,
     quality_trim_3p: Option<QualityTrim>,
@@ -1840,82 +1789,23 @@ impl<'a> Pipeline<'a> {
         for (i, rec) in records.iter().enumerate() {
             pre_adapter_lens[i] = rec.seq.len();
         }
-        let overlap_result = if cfg.use_pe_overlap {
-            // The probe reads the reverse-complemented mate's bases just before the
-            // insert's end, late in that read, where a read whose quality fades is worst;
-            // so that's the mate with the larger share of Q20 bases (R2 on a tie).
-            let [(q20_r1, len_r1), (q20_r2, len_r2)] = q20_of_total;
-            let rc_mate = if q20_r1 * len_r2 > q20_r2 * len_r1 { 0 } else { 1 };
-            let fwd_mate = 1 - rc_mate;
-            // The shift is defined as `I − len`, `len` the reverse-complemented mate's.
-            let center_shift = self.overlap.walk_start.center_shift(records[rc_mate].seq.len());
-            let result = detect_pe_overlap(
-                &records[fwd_mate].seq,
-                &records[rc_mate].seq,
-                cfg.overlap_min_length,
-                cfg.overlap_max_mismatch_rate,
-                cfg.overlap_diagnostic_length,
-                &self.overlap.evidence_libraries[rc_mate],
-                center_shift,
-                cfg.insert_size_stats,
-                [cfg.mate_prefix_lens[fwd_mate], cfg.mate_prefix_lens[rc_mate]],
-                cfg.overlap_evidence,
-                cfg.overlap_evidence.trust_max_chance(),
-                &mut self.overlap_scratch,
-            );
-            if let Some(insert) = result.inferred_insert {
-                self.tally.inserts.record(insert);
-                if self.overlap.learning {
-                    let mates = [records[0].seq.as_slice(), &records[1].seq];
-                    self.tally.kit_votes.record(&mates, insert);
-                }
-            }
-            if cfg.insert_size_stats {
-                self.agg.observe_insert(result);
-            }
-            result
-        } else {
-            WalkResult { inferred_insert: None, histogram_insert: None }
-        };
-        let overlap_fired = overlap_result.inferred_insert.is_some();
-        let mut insert_ends: [Option<usize>; 2] = [overlap_result.inferred_insert; 2];
-        if let Some(insert_len) = overlap_result.inferred_insert {
-            if insert_len < records[0].seq.len() {
-                records[0].seq.truncate(insert_len);
-                records[0].qual.truncate(insert_len);
-            }
-            if insert_len < records[1].seq.len() {
-                records[1].seq.truncate(insert_len);
-                records[1].qual.truncate(insert_len);
-            }
+        let seqs: [&[u8]; 2] =
+            [&records[0].seq, records.get(1).map_or(&[] as &[u8], |mate| &mate.seq)];
+        let InsertEnds { ends: insert_ends, overlap } = cfg.insert_search.find(
+            &seqs[..num_mates],
+            q20_of_total,
+            cfg.mate_prefix_lens,
+            &self.overlap,
+            Some(&mut self.tally),
+            &mut self.overlap_scratch,
+        );
+        if cfg.insert_search.use_pe_overlap && cfg.insert_search.insert_size_stats {
+            self.agg.observe_insert(overlap);
         }
-        // Sequence-based adapter trim. Three regimes:
-        //   * overlap fired: skip — overlap's combined R1+R2 evidence already cut
-        //     correctly; re-running would chance-hit the (clean) read tail.
-        //   * overlap enabled but didn't fire: cap search to k < overlap_min_length.
-        //     Inserts ≥ overlap_min_length must produce a probe-passable overlap,
-        //     so a successful sequence-only match past that range can only be a
-        //     chance hit on random tail bases. Keeps the genuine I < min_overlap
-        //     fallback (very-short inserts overlap can't reach).
-        //   * overlap disabled (incl. SE): no cap; full-range search.
-        let max_k = if cfg.use_pe_overlap { Some(cfg.overlap_min_length) } else { None };
-        if !cfg.adapters.is_empty() && !overlap_fired {
-            for (i, rec) in records.iter_mut().enumerate() {
-                let mate_adapters = cfg.adapters.for_mate(i);
-                if mate_adapters.is_empty() {
-                    continue;
-                }
-                if let Some(pos) = find_best_adapter_match(
-                    &rec.seq,
-                    mate_adapters,
-                    cfg.adapter_min_length,
-                    cfg.adapter_mismatch_rate,
-                    max_k,
-                ) {
-                    rec.seq.truncate(pos);
-                    rec.qual.truncate(pos);
-                    insert_ends[i] = Some(pos);
-                }
+        for (rec, end) in records.iter_mut().zip(insert_ends) {
+            if let Some(end) = end {
+                rec.seq.truncate(end);
+                rec.qual.truncate(end);
             }
         }
         let after_adapter = sum_seq_bases(records);

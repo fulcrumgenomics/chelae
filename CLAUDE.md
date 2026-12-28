@@ -96,6 +96,7 @@ The crate produces both a library (`chelae_lib`) and a binary (`chelae`).
 
 - `mod.rs` — Exposes `IUPAC_MASKS`, a 256-entry ASCII-indexed LUT mapping base characters (ACGT + IUPAC ambiguity codes, case-insensitive) to 4-bit masks. Two bases are IUPAC-compatible iff `IUPAC_MASKS[a] & IUPAC_MASKS[b] != 0`. The adapter matcher's IUPAC slow path uses this.
 - `adapter_db.rs` — `KitAdapter` preset table (`truseq`, `nextera`, `small-rna`, `aviti`, `mgi` / `dnbseq` alias) + the `all` union. Exposed to `trim` via `--kit`.
+- `overlap.rs` — Finds where the insert ends in each read: the PE-overlap walk and its adapter-evidence check, the 3' adapter search by sequence, and what a run learns from its first pairs. `InsertSearch::find` is the entry point `trim`'s pipeline calls. It's in the library so that other tools can trim the same way; a tool passes each pair's own prefix lengths, so they needn't come from a read-structure.
 
 ### Binary (`src/bin/`)
 
