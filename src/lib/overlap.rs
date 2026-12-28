@@ -2010,7 +2010,11 @@ pub fn load_adapter_fasta_with_names(path: &Path) -> Result<Vec<(String, Vec<u8>
             ));
         }
         validate_adapter_bases(seq).map_err(|m| {
-            anyhow!("Adapter FASTA {path:?} record {}: {m} (sequence {seq:?})", i + 1)
+            anyhow!(
+                "Adapter FASTA {path:?} record {}: {m} (sequence {})",
+                i + 1,
+                String::from_utf8_lossy(seq)
+            )
         })?;
     }
     Ok(out)
