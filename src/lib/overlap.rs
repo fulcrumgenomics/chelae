@@ -2187,6 +2187,21 @@ mod tests {
     }
 
     #[test]
+    fn search_finds_an_adapter_at_any_base_when_a_mate_is_too_short_to_overlap() {
+        let [r1, r2] = truseq_pair(&make_template(70, 5));
+        let search = search(&["truseq"], true);
+        assert_eq!(ends_of(&search, &[r1[..29].to_vec(), r2.clone()], [0, 0]), [None, Some(70)]);
+        assert_eq!(ends_of(&search, &[r1, r2[..29].to_vec()], [0, 0]), [Some(70), None]);
+    }
+
+    #[test]
+    fn search_ignores_a_late_adapter_when_the_mates_could_overlap_but_do_not() {
+        let [_, r2] = truseq_pair(&make_template(70, 5));
+        let search = search(&["truseq"], true);
+        assert_eq!(ends_of(&search, &[make_template(100, 6), r2], [0, 0]), [None; 2]);
+    }
+
+    #[test]
     fn search_finds_an_insert_end_past_the_reads_within_the_mate_prefixes() {
         let molecule = make_template(105, 5);
         let mates = truseq_pair(&molecule).map(|read| read[..100].to_vec());
