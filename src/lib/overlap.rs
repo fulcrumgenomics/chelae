@@ -3811,6 +3811,15 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_fasta_base_is_reported_with_its_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adapters.fa");
+        std::fs::write(&path, ">a\nACGTZA\n").unwrap();
+        let error = load_adapter_fasta_with_names(&path).unwrap_err().to_string();
+        assert!(error.ends_with("invalid base 'Z' at position 4 (sequence ACGTZA)"), "{error}");
+    }
+
+    #[test]
     fn a_tail_within_two_mismatches_of_a_kits_adapter_votes_for_that_kit() {
         let votes = votes_of(&with_mismatches(TRUSEQ_R1, &[3, 9]), b"");
         assert_eq!(votes, kit_votes(&[("truseq", 1)]));
